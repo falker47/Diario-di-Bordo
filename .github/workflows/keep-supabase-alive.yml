@@ -1,7 +1,12 @@
 name: Keep Supabase Alive
 
-# Genera attivita' di scrittura reale sul DB Supabase ogni 2 giorni
+# Genera attivita' reale sul DB Supabase tre volte al giorno
 # per evitare l'auto-pause del piano Free.
+#
+# Supabase chiede "a few user requests to the database each day":
+# https://supabase.com/docs/guides/platform/free-project-pausing
+# Con un solo UPDATE ogni 2 giorni e' arrivato lo stesso l'avviso di
+# pausa (27/12/2026), quindi ogni run fa un UPDATE e una lettura.
 #
 # Il semplice SELECT REST con anon key non e' sufficiente: l'auto-pause
 # di Supabase filtra i pattern sintetici (richieste anon regolari).
@@ -12,11 +17,13 @@ name: Keep Supabase Alive
 # Dopo il ping, committa un timestamp in .github/last-keep-alive.txt
 # per tenere il repo "attivo" ed evitare che GitHub disabiliti i
 # workflow schedulati dopo 60 giorni di inattivita' del repo.
+# Il commit si fa al massimo ogni 2 giorni, non a ogni run, per non
+# moltiplicare i commit su main e le build che ne derivano.
 
 on:
   schedule:
-    - cron: '0 9 */2 * *'  # ogni 2 giorni alle 09:00 UTC
-  workflow_dispatch:        # esecuzione manuale dalla UI di GitHub
+    - cron: '17 6,12,18 * * *'  # ogni giorno alle 06:17, 12:17 e 18:17 UTC
+  workflow_dispatch:             # esecuzione manuale dalla UI di GitHub
 
 permissions:
   contents: write           # necessario per il commit del timestamp
@@ -73,7 +80,35 @@ jobs:
 
           echo "Ping riuscito — UPDATE registrato sul DB."
 
+          # Seconda richiesta: rilegge la riga appena scritta.
+          response=$(curl -sS -o /tmp/body -w "%{http_code}" \
+            "${SUPABASE_URL}/rest/v1/_keep_alive?id=eq.1&select=id,pinged_at" \
+            -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}")
+
+          if [ "${response}" != "200" ] || ! grep -q '"pinged_at"' /tmp/body; then
+            echo "::error::Lettura di _keep_alive fallita (HTTP ${response})."
+            exit 1
+          fi
+
+          echo "Lettura riuscita."
+
+      - name: Check timestamp age
+        id: age
+        run: |
+          set -euo pipefail
+          last=$(cat .github/last-keep-alive.txt 2>/dev/null || true)
+          last_epoch=$(date -u -d "${last:-1970-01-01}" +%s 2>/dev/null || echo 0)
+          hours=$(( ($(date -u +%s) - last_epoch) / 3600 ))
+          echo "Ultimo timestamp: ${last:-nessuno} (${hours} ore fa)"
+          if [ "${hours}" -ge 47 ]; then
+            echo "commit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "commit=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Update keep-alive timestamp
+        if: steps.age.outputs.commit == 'true'
         run: |
           set -euo pipefail
           mkdir -p .github
@@ -82,6 +117,7 @@ jobs:
           cat .github/last-keep-alive.txt
 
       - name: Commit and push timestamp
+        if: steps.age.outputs.commit == 'true'
         run: |
           set -euo pipefail
           git config user.name  "github-actions[bot]"
